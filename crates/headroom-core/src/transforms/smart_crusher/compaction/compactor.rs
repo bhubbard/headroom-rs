@@ -39,7 +39,7 @@
 //! [`CellClass::StringifiedJson`]: super::classifier::CellClass::StringifiedJson
 //! [`CellClass::Opaque`]: super::classifier::CellClass::Opaque
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -48,6 +48,45 @@ use sha2::{Digest, Sha256};
 use super::classifier::{classify_cell, CellClass, ClassifyConfig};
 use super::ir::{Bucket, CellValue, Compaction, FieldSpec, Row, Schema};
 use crate::ccr::CcrStore;
+
+/// Hard cap on the column count of a table built from untrusted input.
+/// A wider key union returns [`Compaction::Untouched`] before any schema
+/// or row is built.
+pub const MAX_COLUMNS: usize = 1024;
+
+/// Hard cap on the `rows × columns` cells all tables in one compaction
+/// tree may declare in total (top-level, each bucket, each nested `table`
+/// cell, and columns added by flattening). A table that would exceed it
+/// is left [`Compaction::Untouched`] (or a nested cell stays a JSON
+/// array), so a key-rich row followed by empty objects — or many nested
+/// tables — cannot multiply into a huge matrix.
+pub const MAX_CELLS: usize = 250_000;
+
+/// Shared declared-shape budget for one compaction tree. Every table
+/// reserves its `rows × columns` cells before any schema or row is built,
+/// so nested tables and buckets draw from the same pool as the table that
+/// contains them.
+struct TableBudget {
+    cells_left: usize,
+}
+
+impl TableBudget {
+    fn new() -> Self {
+        Self {
+            cells_left: MAX_CELLS,
+        }
+    }
+
+    /// Reserve `cells` declared cells, returning `false` (leaving the
+    /// budget untouched) when the aggregate [`MAX_CELLS`] would be exceeded.
+    fn reserve(&mut self, cells: usize) -> bool {
+        if cells > self.cells_left {
+            return false;
+        }
+        self.cells_left -= cells;
+        true
+    }
+}
 
 /// Config for the compactor.
 #[derive(Debug, Clone)]
@@ -102,7 +141,8 @@ impl Default for CompactConfig {
 /// stored — callers that need `<<ccr:...>>` markers to resolve on
 /// retrieval must use [`compact_with_store`] instead.
 pub fn compact(items: &[Value], cfg: &CompactConfig) -> Compaction {
-    compact_inner(items, cfg, None)
+    let mut budget = TableBudget::new();
+    compact_inner(items, cfg, None, &mut budget)
 }
 
 /// Like [`compact`], but stash every opaque-blob payload in `store` under
@@ -120,13 +160,15 @@ pub fn compact_with_store(
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
 ) -> Compaction {
-    compact_inner(items, cfg, store)
+    let mut budget = TableBudget::new();
+    compact_inner(items, cfg, store, &mut budget)
 }
 
 fn compact_inner(
     items: &[Value],
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    budget: &mut TableBudget,
 ) -> Compaction {
     if items.len() < cfg.min_items {
         return Compaction::Untouched(Value::Array(items.to_vec()));
@@ -149,14 +191,16 @@ fn compact_inner(
 
     if core_ratio < cfg.heterogeneous_core_ratio {
         if let Some(disc) = detect_discriminator(items, &key_freqs, cfg) {
-            return bucket_by(items, &disc, cfg, store);
+            if let Some(bucketed) = bucket_by(items, &disc, cfg, store, budget) {
+                return bucketed;
+            }
         }
         // No clean discriminator — fall through to a sparse Table
         // rather than refusing. A sparse table is still better than
         // letting the lossy path drop fields wholesale.
     }
 
-    build_homogeneous_table(items, &key_freqs, cfg, store)
+    build_homogeneous_table(items, &key_freqs, cfg, store, budget)
 }
 
 fn compute_key_freqs(items: &[Value]) -> BTreeMap<String, usize> {
@@ -171,16 +215,41 @@ fn compute_key_freqs(items: &[Value]) -> BTreeMap<String, usize> {
     freqs
 }
 
+/// True when a column name splits on `.` into an empty path segment
+/// (including a wholly empty name). Decoders still read such names from
+/// older renders for compatibility, but new tables must not author them.
+fn has_empty_path_segment(name: &str) -> bool {
+    name.split('.').any(str::is_empty)
+}
+
 fn build_homogeneous_table(
     items: &[Value],
     key_freqs: &BTreeMap<String, usize>,
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    budget: &mut TableBudget,
 ) -> Compaction {
     // Order: descending frequency, then alphabetical for stability.
     let mut keys: Vec<(&String, &usize)> = key_freqs.iter().collect();
     keys.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     let ordered_keys: Vec<String> = keys.into_iter().map(|(k, _)| k.clone()).collect();
+    // Empty-segment names are legacy-read only: the compactor declines
+    // before rendering a new table with them (`:int`, `meta.:int`).
+    if ordered_keys.iter().any(|k| has_empty_path_segment(k)) {
+        return Compaction::Untouched(Value::Array(items.to_vec()));
+    }
+    // Budget the declared shape before building any schema or row: one
+    // key-rich row followed by empty objects must not expand into a dense
+    // rows x columns matrix, and nested/bucketed tables share one pool.
+    let cells = items.len().saturating_mul(ordered_keys.len());
+    if ordered_keys.len() > MAX_COLUMNS || !budget.reserve(cells) {
+        return Compaction::Untouched(Value::Array(items.to_vec()));
+    }
+    let col_index: HashMap<&str, usize> = ordered_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
 
     let total = items.len();
     let mut field_specs: Vec<FieldSpec> = ordered_keys
@@ -198,10 +267,10 @@ fn build_homogeneous_table(
 
     let mut rows: Vec<Row> = items
         .iter()
-        .map(|item| build_row(item, &ordered_keys, cfg, store))
+        .map(|item| build_row(item, &col_index, cfg, store, budget))
         .collect();
 
-    flatten_uniform_nested(&mut field_specs, &mut rows, cfg);
+    flatten_uniform_nested(&mut field_specs, &mut rows, cfg, budget);
 
     Compaction::Table {
         schema: Schema {
@@ -214,25 +283,32 @@ fn build_homogeneous_table(
 
 fn build_row(
     item: &Value,
-    ordered_keys: &[String],
+    col_index: &HashMap<&str, usize>,
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
+    budget: &mut TableBudget,
 ) -> Row {
-    let obj = match item.as_object() {
-        Some(o) => o,
-        None => return Row::new(vec![]),
+    let Some(obj) = item.as_object() else {
+        return Row::default();
     };
-    let cells: Vec<CellValue> = ordered_keys
+    // Store only the keys this row actually has; absent columns stay
+    // absent instead of materialising `CellValue::Missing` for each one.
+    let cells: Vec<(usize, CellValue)> = obj
         .iter()
-        .map(|k| match obj.get(k) {
-            None => CellValue::Missing,
-            Some(v) => cell_from_value(v, cfg, store),
+        .filter_map(|(k, v)| {
+            let col = *col_index.get(k.as_str())?;
+            Some((col, cell_from_value(v, cfg, store, budget)))
         })
         .collect();
-    Row::new(cells)
+    Row::from_sparse(cells)
 }
 
-fn cell_from_value(v: &Value, cfg: &CompactConfig, store: Option<&Arc<dyn CcrStore>>) -> CellValue {
+fn cell_from_value(
+    v: &Value,
+    cfg: &CompactConfig,
+    store: Option<&Arc<dyn CcrStore>>,
+    budget: &mut TableBudget,
+) -> CellValue {
     match classify_cell(v, &cfg.classify) {
         CellClass::Scalar => CellValue::Scalar(v.clone()),
         CellClass::JsonObject => CellValue::Scalar(v.clone()), // flatten pass may promote
@@ -240,7 +316,10 @@ fn cell_from_value(v: &Value, cfg: &CompactConfig, store: Option<&Arc<dyn CcrSto
             // Recurse if the inner array is array-of-objects; else scalar.
             if let Value::Array(items) = v {
                 if items.iter().all(|i| matches!(i, Value::Object(_))) && items.len() >= 2 {
-                    return CellValue::Nested(Box::new(compact_inner(items, cfg, store)));
+                    let nested = compact_inner(items, cfg, store, budget);
+                    if nested.was_compacted() {
+                        return CellValue::Nested(Box::new(nested));
+                    }
                 }
             }
             CellValue::Scalar(v.clone())
@@ -249,7 +328,10 @@ fn cell_from_value(v: &Value, cfg: &CompactConfig, store: Option<&Arc<dyn CcrSto
             // If the parsed JSON is an array of objects, recurse into a nested table.
             if let Value::Array(items) = &parsed {
                 if items.iter().all(|i| matches!(i, Value::Object(_))) && items.len() >= 2 {
-                    return CellValue::Nested(Box::new(compact_inner(items, cfg, store)));
+                    let nested = compact_inner(items, cfg, store, budget);
+                    if nested.was_compacted() {
+                        return CellValue::Nested(Box::new(nested));
+                    }
                 }
             }
             // Keep any other container-shaped string as a string. Un-escaping it would render it
@@ -284,8 +366,15 @@ fn cell_from_value(v: &Value, cfg: &CompactConfig, store: Option<&Arc<dyn CcrSto
 
 /// Promote fields whose every row holds an object with the same key
 /// set into dotted columns. Bounded by `cfg.max_flatten_inner_keys` so
-/// a 50-key inner schema doesn't blow up the table width.
-fn flatten_uniform_nested(specs: &mut Vec<FieldSpec>, rows: &mut [Row], cfg: &CompactConfig) {
+/// a 50-key inner schema doesn't blow up the table width, and by the
+/// table's `MAX_COLUMNS` and the shared cell budget so flattening cannot
+/// push the table (or tree) past its declared-shape bounds.
+fn flatten_uniform_nested(
+    specs: &mut Vec<FieldSpec>,
+    rows: &mut [Row],
+    cfg: &CompactConfig,
+    budget: &mut TableBudget,
+) {
     let mut i = 0;
     while i < specs.len() {
         let inner_keys = match uniform_object_keys(specs, rows, i) {
@@ -296,6 +385,12 @@ fn flatten_uniform_nested(specs: &mut Vec<FieldSpec>, rows: &mut [Row], cfg: &Co
             }
         };
 
+        // Flattening an empty inner key would author `parent.` (an empty
+        // path segment); skip flattening and keep the object as JSON.
+        if inner_keys.iter().any(|k| has_empty_path_segment(k)) {
+            i += 1;
+            continue;
+        }
         let parent_name = specs[i].name.clone();
         let new_specs: Vec<FieldSpec> = inner_keys
             .iter()
@@ -306,33 +401,44 @@ fn flatten_uniform_nested(specs: &mut Vec<FieldSpec>, rows: &mut [Row], cfg: &Co
             })
             .collect();
         let n_new = new_specs.len();
+        // Flattening replaces one column with `n_new`: check the resulting
+        // width and charge the added declared cells to the shared budget.
+        // A column that would not fit stays a JSON cell.
+        let projected_columns = specs.len() - 1 + n_new;
+        let extra_cells = rows.len().saturating_mul(n_new - 1);
+        if projected_columns > MAX_COLUMNS || !budget.reserve(extra_cells) {
+            i += 1;
+            continue;
+        }
 
         // Splice into specs: replace specs[i] with new_specs.
         specs.splice(i..i + 1, new_specs);
 
-        // Rewrite each row: replace row.0[i] with N expanded cells.
+        // Rewrite each row: replace the cell at column i with the n_new
+        // expanded cells, shifting the columns after it. Sparse rows store
+        // only present cells, so a missing parent or inner key stays absent
+        // instead of filling a `Missing` slot.
         for row in rows.iter_mut() {
-            let original = row.0.remove(i);
-            let inner_obj: Option<serde_json::Map<String, Value>> = match original {
-                CellValue::Scalar(Value::Object(map)) => Some(map),
-                CellValue::Missing => None,
-                _ => unreachable!(
-                    "uniform_object_keys guarantees every cell is Scalar(Object) or Missing"
-                ),
-            };
-            let expanded: Vec<CellValue> = inner_keys
-                .iter()
-                .map(|k| match &inner_obj {
-                    None => CellValue::Missing,
-                    Some(map) => match map.get(k) {
-                        None => CellValue::Missing,
-                        Some(v) => CellValue::Scalar(v.clone()),
-                    },
-                })
-                .collect();
-            for (offset, cell) in expanded.into_iter().enumerate() {
-                row.0.insert(i + offset, cell);
+            let original = row.remove(i);
+            for (column, _) in row.0.iter_mut() {
+                if *column > i {
+                    *column = *column - 1 + n_new;
+                }
             }
+            match original {
+                None | Some(CellValue::Missing) => {}
+                Some(CellValue::Scalar(Value::Object(map))) => {
+                    for (offset, k) in inner_keys.iter().enumerate() {
+                        if let Some(v) = map.get(k) {
+                            row.0.push((i + offset, CellValue::Scalar(v.clone())));
+                        }
+                    }
+                }
+                Some(_) => unreachable!(
+                    "uniform_object_keys guarantees every present cell is Scalar(Object)"
+                ),
+            }
+            row.0.sort_by_key(|(column, _)| *column);
         }
 
         // Refine type tags + nullability from data.
@@ -352,27 +458,25 @@ fn infer_type_tag_from_cells(rows: &[Row], col: usize, nullable: &mut bool) -> S
     let mut tag = "string";
     let mut saw_value = false;
     for row in rows {
-        if let Some(cell) = row.0.get(col) {
-            match cell {
-                CellValue::Missing => *nullable = true,
-                CellValue::Scalar(Value::Null) => *nullable = true,
-                CellValue::Scalar(v) => {
-                    if !saw_value {
-                        tag = type_tag_for(v);
-                        saw_value = true;
-                    } else if type_tag_for(v) != tag {
-                        tag = "json";
-                    }
+        match row.get(col) {
+            None | Some(CellValue::Missing) => *nullable = true,
+            Some(CellValue::Scalar(Value::Null)) => *nullable = true,
+            Some(CellValue::Scalar(v)) => {
+                if !saw_value {
+                    tag = type_tag_for(v);
+                    saw_value = true;
+                } else if type_tag_for(v) != tag {
+                    tag = "json";
                 }
-                _ => tag = "json",
             }
+            Some(_) => tag = "json",
         }
     }
     tag.to_string()
 }
 
 /// Returns Some(inner_keys) if every row's cell at `col` is an object
-/// with the same key set (or Missing). None otherwise.
+/// with the same key set (or Missing/absent). None otherwise.
 fn uniform_object_keys(specs: &[FieldSpec], rows: &[Row], col: usize) -> Option<Vec<String>> {
     if specs[col].name.contains('.') {
         // Already a flattened column.
@@ -381,10 +485,9 @@ fn uniform_object_keys(specs: &[FieldSpec], rows: &[Row], col: usize) -> Option<
     let mut canonical: Option<Vec<String>> = None;
     let mut saw_object = false;
     for row in rows {
-        let cell = row.0.get(col)?;
-        match cell {
-            CellValue::Missing => continue,
-            CellValue::Scalar(Value::Object(map)) => {
+        match row.get(col) {
+            None | Some(CellValue::Missing) => continue,
+            Some(CellValue::Scalar(Value::Object(map))) => {
                 let keys: Vec<String> = map.keys().cloned().collect();
                 saw_object = true;
                 match &canonical {
@@ -396,7 +499,7 @@ fn uniform_object_keys(specs: &[FieldSpec], rows: &[Row], col: usize) -> Option<
                     }
                 }
             }
-            _ => return None,
+            Some(_) => return None,
         }
     }
     if !saw_object {
@@ -507,7 +610,8 @@ fn bucket_by(
     discriminator: &str,
     cfg: &CompactConfig,
     store: Option<&Arc<dyn CcrStore>>,
-) -> Compaction {
+    budget: &mut TableBudget,
+) -> Option<Compaction> {
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for item in items {
         let key = item
@@ -518,42 +622,52 @@ fn bucket_by(
             .to_string();
         groups.entry(key).or_default().push(item.clone());
     }
-    let buckets: Vec<Bucket> = groups
-        .into_iter()
-        .map(|(key, group_items)| {
-            let inner = compact_inner(&group_items, cfg, store);
-            match inner {
-                Compaction::Table { schema, rows, .. } => Bucket {
-                    key: Value::String(key),
-                    schema,
-                    rows,
-                },
-                _ => {
-                    // Sub-compaction declined — fall back to a degenerate
-                    // single-column "value" table holding the raw items.
-                    Bucket {
-                        key: Value::String(key),
-                        schema: Schema {
-                            fields: vec![FieldSpec {
-                                name: "value".into(),
-                                type_tag: "json".into(),
-                                nullable: false,
-                            }],
-                        },
-                        rows: group_items
-                            .into_iter()
-                            .map(|v| Row::new(vec![CellValue::Scalar(v)]))
-                            .collect(),
-                    }
+    // Declining bucketing must give back every cell its buckets (and
+    // their nested tables) reserved, so the caller's fallback table gets
+    // the full remaining budget.
+    let saved_cells = budget.cells_left;
+    let mut buckets = Vec::with_capacity(groups.len());
+    for (key, group_items) in groups {
+        let inner = compact_inner(&group_items, cfg, store, budget);
+        match inner {
+            Compaction::Table { schema, rows, .. } => buckets.push(Bucket {
+                key: Value::String(key),
+                schema,
+                rows,
+            }),
+            _ if group_items.len() < cfg.min_items => {
+                // Single-item bucket (below `min_items`): fall back to a
+                // 1-column "value" table if budget allows.
+                if !budget.reserve(group_items.len()) {
+                    budget.cells_left = saved_cells;
+                    return None;
                 }
+                buckets.push(Bucket {
+                    key: Value::String(key),
+                    schema: Schema {
+                        fields: vec![FieldSpec {
+                            name: "value".into(),
+                            type_tag: "json".into(),
+                            nullable: false,
+                        }],
+                    },
+                    rows: group_items
+                        .into_iter()
+                        .map(|v| Row::new(vec![CellValue::Scalar(v)]))
+                        .collect(),
+                });
             }
-        })
-        .collect();
-    Compaction::Buckets {
+            _ => {
+                budget.cells_left = saved_cells;
+                return None;
+            }
+        }
+    }
+    Some(Compaction::Buckets {
         discriminator: discriminator.to_string(),
         buckets,
         original_count: items.len(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -686,11 +800,11 @@ mod tests {
             Compaction::Table { rows, .. } => {
                 // payload column should be Nested(Compaction::Table).
                 let payload_idx = 1; // depends on order; check both
-                let cell0 = &rows[0].0[0];
-                let cell1 = &rows[0].0[1];
+                let cell0 = rows[0].get(0).unwrap();
+                let cell1 = rows[0].get(1).unwrap();
                 let nested_count = [cell0, cell1]
                     .iter()
-                    .filter(|c| matches!(***c, CellValue::Nested(_)))
+                    .filter(|c| matches!(**c, CellValue::Nested(_)))
                     .count();
                 let _ = payload_idx;
                 assert_eq!(nested_count, 1, "expected exactly one Nested cell");
@@ -713,12 +827,12 @@ mod tests {
                     .iter()
                     .position(|f| f.name == "blob")
                     .expect("blob col");
-                match &rows[0].0[blob_idx] {
-                    CellValue::OpaqueRef {
+                match rows[0].get(blob_idx) {
+                    Some(CellValue::OpaqueRef {
                         ccr_hash,
                         byte_size,
                         kind,
-                    } => {
+                    }) => {
                         assert!(!ccr_hash.is_empty());
                         assert_eq!(*byte_size, big.len());
                         assert_eq!(*kind, OpaqueKind::Base64Blob);
@@ -843,8 +957,8 @@ mod tests {
                     .iter()
                     .position(|f| f.name == "blob")
                     .expect("blob col");
-                match &rows[0].0[blob_idx] {
-                    CellValue::OpaqueRef { ccr_hash, .. } => ccr_hash.clone(),
+                match rows[0].get(blob_idx) {
+                    Some(CellValue::OpaqueRef { ccr_hash, .. }) => ccr_hash.clone(),
                     other => panic!("expected OpaqueRef, got {other:?}"),
                 }
             }
@@ -882,5 +996,215 @@ mod tests {
         assert_eq!(fmt.format(&without), fmt.format(&with));
         // ...and that write actually happened.
         assert!(!store.is_empty());
+    }
+
+    #[test]
+    fn oversized_sparse_tables_are_untouched() {
+        // A key-rich row followed by empty ones used to expand to a dense
+        // rows x columns matrix before any budget check. Both the column
+        // cap and the row x column cell budget must decline instead.
+        let wide: serde_json::Map<String, Value> = (0..=MAX_COLUMNS)
+            .map(|i| (format!("k{i}"), json!(i)))
+            .collect();
+        let items = vec![Value::Object(wide), json!({})];
+        assert!(
+            matches!(compact(&items, &cfg()), Compaction::Untouched(_)),
+            "columns over MAX_COLUMNS must stay untouched"
+        );
+
+        let cols = 500usize;
+        let rows = (MAX_CELLS / cols) + 2; // > MAX_CELLS cells, <= MAX_COLUMNS columns
+        let wide: serde_json::Map<String, Value> =
+            (0..cols).map(|i| (format!("k{i}"), json!(i))).collect();
+        let mut items = vec![Value::Object(wide)];
+        items.extend(std::iter::repeat_with(|| json!({})).take(rows - 1));
+        assert!(
+            matches!(compact(&items, &cfg()), Compaction::Untouched(_)),
+            "rows x columns over MAX_CELLS must stay untouched"
+        );
+    }
+
+    #[test]
+    fn sparse_rows_store_only_present_cells() {
+        let items = vec![
+            json!({"id": 1, "note": "a"}),
+            json!({"id": 2}),
+            json!({"id": 3, "note": "c"}),
+        ];
+        match compact(&items, &cfg()) {
+            Compaction::Table { schema, rows, .. } => {
+                assert_eq!(schema.field_names(), vec!["id", "note"]);
+                assert_eq!(rows[0].len(), 2);
+                assert_eq!(rows[1].len(), 1, "missing note must not be stored");
+                assert!(rows[1].get(1).is_none());
+                assert!(matches!(
+                    rows[1].get(0),
+                    Some(CellValue::Scalar(Value::Number(_)))
+                ));
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    /// Declared cells across a compaction tree (buckets and nested tables
+    /// included).
+    fn declared_cells(c: &Compaction) -> usize {
+        match c {
+            Compaction::Table { schema, rows, .. } => table_declared_cells(schema, rows),
+            Compaction::Buckets { buckets, .. } => buckets
+                .iter()
+                .map(|b| table_declared_cells(&b.schema, &b.rows))
+                .sum(),
+            Compaction::OpaqueRef { .. } | Compaction::Untouched(_) => 0,
+        }
+    }
+
+    fn table_declared_cells(schema: &Schema, rows: &[Row]) -> usize {
+        rows.len() * schema.fields.len()
+            + rows
+                .iter()
+                .flat_map(|row| row.0.iter().map(|(_, cell)| cell))
+                .map(|cell| match cell {
+                    CellValue::Nested(sub) => declared_cells(sub),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+
+    fn nested_table_count(c: &Compaction) -> usize {
+        let count = |cell: &CellValue| match cell {
+            CellValue::Nested(sub) => 1 + nested_table_count(sub),
+            _ => 0,
+        };
+        match c {
+            Compaction::Table { rows, .. } => rows
+                .iter()
+                .flat_map(|row| row.0.iter().map(|(_, cell)| cell))
+                .map(count)
+                .sum(),
+            Compaction::Buckets { buckets, .. } => buckets
+                .iter()
+                .flat_map(|b| b.rows.iter())
+                .flat_map(|row| row.0.iter().map(|(_, cell)| cell))
+                .map(count)
+                .sum(),
+            Compaction::OpaqueRef { .. } | Compaction::Untouched(_) => 0,
+        }
+    }
+
+    #[test]
+    fn new_tables_never_author_empty_path_segments() {
+        // Legacy decoders read `:int` / `meta.:int`, but the compactor
+        // declines newly authored tables with empty-segment column names.
+        let empty_key: Vec<Value> = (0..40).map(|_| json!({"": 1})).collect();
+        assert!(matches!(
+            compact(&empty_key, &cfg()),
+            Compaction::Untouched(_)
+        ));
+        let nested_empty: Vec<Value> = (0..40).map(|_| json!({"meta": {"": 1}})).collect();
+        match compact(&nested_empty, &cfg()) {
+            Compaction::Table { schema, .. } => {
+                assert_eq!(schema.field_names(), vec!["meta"]);
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flattening_stays_within_the_column_and_cell_budgets() {
+        // 244 rows x 1024 columns fits before flattening, but each column's
+        // 6-key object would expand to 6 columns -> 6,144 columns.
+        let wide: serde_json::Map<String, Value> = (0..MAX_COLUMNS)
+            .map(|i| {
+                (
+                    format!("k{i}"),
+                    json!({"a": i, "b": i, "c": i, "d": i, "e": i, "f": i}),
+                )
+            })
+            .collect();
+        let mut items = vec![Value::Object(wide)];
+        items.extend((1..244).map(|_| json!({})));
+        let c = compact(&items, &cfg());
+        match &c {
+            Compaction::Table { schema, rows, .. } => {
+                assert!(
+                    schema.fields.len() <= MAX_COLUMNS,
+                    "flattening produced {} columns",
+                    schema.fields.len()
+                );
+                assert!(rows.len() * schema.fields.len() <= MAX_CELLS);
+            }
+            other => panic!("expected a bounded Table, got {other:?}"),
+        }
+        assert!(declared_cells(&c) <= MAX_CELLS);
+
+        // 2,400 rows x 100 columns is 240,000 cells, leaving room for only
+        // 10,000 more; flattening 100 6-key objects would add 1,200,000.
+        let wide: serde_json::Map<String, Value> = (0..100)
+            .map(|i| {
+                (
+                    format!("k{i}"),
+                    json!({"a": i, "b": i, "c": i, "d": i, "e": i, "f": i}),
+                )
+            })
+            .collect();
+        let mut items = vec![Value::Object(wide)];
+        items.extend((1..2400).map(|_| json!({})));
+        let c = compact(&items, &cfg());
+        match &c {
+            Compaction::Table { schema, .. } => {
+                assert_eq!(schema.fields.len(), 100, "flattening must be skipped");
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+        assert!(declared_cells(&c) <= MAX_CELLS);
+    }
+
+    #[test]
+    fn nested_tables_share_the_cell_budget_and_fallback_round_trips() {
+        // Each nested table declares 84 x 1000 = 84,000 cells; three would
+        // total 252,000, over the shared 250,000-cell tree budget.
+        let nested = || -> Value {
+            let mut rows = vec![Value::Object(
+                (0..1000).map(|i| (format!("k{i}"), json!(i))).collect(),
+            )];
+            rows.extend((1..84).map(|_| json!({})));
+            Value::Array(rows)
+        };
+        let items = vec![
+            json!({"a": nested()}),
+            json!({"b": nested()}),
+            json!({"c": nested()}),
+        ];
+        let c = compact(&items, &cfg());
+        assert!(matches!(&c, Compaction::Table { .. }));
+        assert!(
+            declared_cells(&c) <= MAX_CELLS,
+            "nested tables declared {} cells",
+            declared_cells(&c)
+        );
+        assert_eq!(
+            nested_table_count(&c),
+            2,
+            "the third nested table must stay a JSON array"
+        );
+    }
+
+    #[test]
+    fn bucket_budget_overrun_falls_back_to_untouched() {
+        // Two buckets of 125 rows x 1001 columns each declare 250,250
+        // cells; the shared budget declines the second bucket, and the
+        // whole-array fallback (250 x 1001 = 250,250) is over MAX_CELLS.
+        let mut items = Vec::new();
+        for kind in ["a", "b"] {
+            let mut row = serde_json::Map::new();
+            row.insert("kind".into(), json!(kind));
+            for i in 0..1000 {
+                row.insert(format!("k{i}"), json!(i));
+            }
+            items.push(Value::Object(row));
+            items.extend((1..125).map(|_| json!({"kind": kind})));
+        }
+        assert!(matches!(compact(&items, &cfg()), Compaction::Untouched(_)));
     }
 }

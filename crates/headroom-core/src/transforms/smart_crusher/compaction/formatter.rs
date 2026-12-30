@@ -98,7 +98,10 @@ fn compaction_to_json(c: &Compaction) -> Value {
             "_schema": schema_to_json(schema),
             "_kept": rows.len(),
             "_total": original_count,
-            "_rows": rows.iter().map(row_to_json).collect::<Vec<_>>(),
+            "_rows": rows
+                .iter()
+                .map(|row| row_to_json(row, schema.fields.len()))
+                .collect::<Vec<_>>(),
         }),
         Compaction::Buckets {
             discriminator,
@@ -113,7 +116,11 @@ fn compaction_to_json(c: &Compaction) -> Value {
                 .map(|b| json!({
                     "_key": b.key.clone(),
                     "_schema": schema_to_json(&b.schema),
-                    "_rows": b.rows.iter().map(row_to_json).collect::<Vec<_>>(),
+                    "_rows": b
+                        .rows
+                        .iter()
+                        .map(|row| row_to_json(row, b.schema.fields.len()))
+                        .collect::<Vec<_>>(),
                 }))
                 .collect::<Vec<_>>(),
         }),
@@ -148,8 +155,31 @@ fn schema_to_json(s: &Schema) -> Value {
     )
 }
 
-fn row_to_json(row: &Row) -> Value {
-    Value::Array(row.0.iter().map(cell_to_json).collect())
+fn row_to_json(row: &Row, columns: usize) -> Value {
+    debug_assert_row_shape(row, columns);
+    // JSON rows stay positional: absent columns render as null, matching
+    // `CellValue::Missing`.
+    let mut cells = vec![Value::Null; columns];
+    for (col, cell) in &row.0 {
+        if let Some(slot) = cells.get_mut(*col) {
+            *slot = cell_to_json(cell);
+        }
+    }
+    Value::Array(cells)
+}
+
+/// Debug check for [`Row`]'s sparse invariant: sorted, unique, in-range
+/// columns with no `Missing` entries. Release builds trust the compactor
+/// and ignore malformed extras deterministically.
+fn debug_assert_row_shape(row: &Row, columns: usize) {
+    debug_assert!(
+        row.0.windows(2).all(|w| w[0].0 < w[1].0)
+            && row
+                .0
+                .iter()
+                .all(|(col, cell)| *col < columns && !matches!(cell, CellValue::Missing)),
+        "row must hold sorted, unique, in-range, non-Missing cells: {row:?}"
+    );
 }
 
 fn cell_to_json(c: &CellValue) -> Value {
@@ -288,13 +318,24 @@ fn write_table(
 
     // Rows.
     for row in rows {
-        let cells: Vec<String> = row
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format_cell(c, json_cols.get(i).copied().unwrap_or(false)))
-            .collect();
-        out.push_str(&cells.join(","));
+        debug_assert_row_shape(row, schema.fields.len());
+        let mut next = 0usize;
+        for col in 0..schema.fields.len() {
+            if col > 0 {
+                out.push(',');
+            }
+            let cell = match row.0.get(next) {
+                Some((c, cell)) if *c == col => {
+                    next += 1;
+                    cell
+                }
+                _ => &CellValue::Missing,
+            };
+            out.push_str(&format_cell(
+                cell,
+                json_cols.get(col).copied().unwrap_or(false),
+            ));
+        }
         out.push('\n');
     }
 }
@@ -526,11 +567,12 @@ fn write_kv_table(
     out.push('\n');
 
     for row in rows {
-        // Compactor invariant: one cell per schema field. zip() would
-        // silently drop extras — fail loudly in debug builds instead.
-        debug_assert_eq!(row.0.len(), schema.fields.len());
+        debug_assert_row_shape(row, schema.fields.len());
         let mut wrote_first = false;
-        for (field, cell) in schema.fields.iter().zip(row.0.iter()) {
+        for (col, cell) in &row.0 {
+            let Some(field) = schema.fields.get(*col) else {
+                continue;
+            };
             let rendered = match cell {
                 CellValue::Missing => continue,
                 CellValue::Scalar(v) => kv_scalar(v),
